@@ -144,6 +144,51 @@ jobs:
             GLHello/build/GLHello.dsk
             GLHello/glhello_gen.h
 
+  # UTM Clipboard: Mac OS 9 background-only app, text clipboard over the
+  # .VirtioSerial driver (classicvirtio fork, device-console.c).
+  utmclipboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout Universal Interfaces
+        uses: actions/checkout@v4
+        with:
+          repository: brunocastello/iWordle
+          ref: 7483dbeddd5d8c9d73bb362c24ad70ce5d6d7f45
+          path: sdk
+          sparse-checkout: third_party/InterfacesAndLibraries
+
+      - name: Build UTM Clipboard with Retro68 (PowerPC)
+        run: |
+          docker pull -q ghcr.io/autc04/retro68
+          docker run --rm -v "$PWD:/src" -w /src/UTMClipboard -i ghcr.io/autc04/retro68 /bin/bash <<'EOF2'
+          set -e
+          /Retro68-build/bin/interfaces-and-libraries.sh /Retro68-build/toolchain /src/sdk/third_party/InterfacesAndLibraries
+          command -v cmake >/dev/null || { apt-get update -qq && apt-get install -y -qq cmake; }
+          TC=$(find /Retro68-build/toolchain -name retroppc.toolchain.cmake | head -1)
+          mkdir -p build && cd build
+          cmake .. -DCMAKE_TOOLCHAIN_FILE="$TC"
+          make
+          ls -l
+          chmod -R a+rwX /src/UTMClipboard/build
+          EOF2
+
+      - name: Inspect output
+        run: |
+          ls -l UTMClipboard/build
+          test -s UTMClipboard/build/UTMClipboard.bin
+          sha256sum UTMClipboard/build/UTMClipboard.bin UTMClipboard/build/UTMClipboard.dsk
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: UTMClipboard
+          path: |
+            UTMClipboard/build/UTMClipboard.bin
+            UTMClipboard/build/UTMClipboard.dsk
+
   # Client encoder for the OS 9 OpenGLLibrary. Runs VirtualIntelMac's generator
   # (MIT, pinned) three times: unpatched, patched without the flag (must be
   # byte-identical to unpatched), and patched with VIM_GEN_ELEMENT_WIDTH=1,
