@@ -52,11 +52,70 @@ const struct _vMode qvModes[] = {
 	{ 3840, 2160 },	/* 30 */
 };
 
-#define QV_NUM_MODES (sizeof(qvModes) / sizeof(qvModes[0]))
+#define QV_NUM_FIXED (sizeof(qvModes) / sizeof(qvModes[0]))
+
+/*
+ * IDs 31 to 36: when the boot resolution (-g, which UTM sets to the host
+ * screen) is not in the fixed table, it and smaller sizes of the same
+ * shape, so the list has modes that fill the host display. The sizes
+ * follow the screen; an ID keeps its place in the list (largest first).
+ * Sizes the fixed table already has are left out. New fixed modes would
+ * move these IDs: add them after the panel IDs instead.
+ */
+#define QV_NUM_PANEL 6
+static struct _vMode panelModes[QV_NUM_PANEL];
+static const UInt16 panelPermille[QV_NUM_PANEL] = { 1000, 868, 759, 677, 600, 540 };
+
+#define QV_NUM_MODES (QV_NUM_FIXED + QV_NUM_PANEL)
+
+static const struct _vMode *ModeAt(UInt32 index)
+{
+	return index < QV_NUM_FIXED ? &qvModes[index] : &panelModes[index - QV_NUM_FIXED];
+}
+
+static Boolean InFixedTable(UInt32 width, UInt32 height)
+{
+	UInt32 i;
+
+	for (i = 0; i < QV_NUM_FIXED; i++) {
+		if (qvModes[i].width == width && qvModes[i].height == height)
+			return true;
+	}
+	return false;
+}
+
+void QemuVga_InitPanelModes(UInt32 width, UInt32 height)
+{
+	UInt32 i, w, h;
+
+	for (i = 0; i < QV_NUM_PANEL; i++)
+		panelModes[i].width = panelModes[i].height = 0;
+	if (width < 640 || height < 400 || InFixedTable(width, height))
+		return;
+	for (i = 0; i < QV_NUM_PANEL; i++) {
+		/* whole 8-pixel characters wide, even height, same shape */
+		w = (width * panelPermille[i] / 1000) & ~7UL;
+		h = ((w * height + width / 2) / width) & ~1UL;
+		if (w < 640 || h < 400 || InFixedTable(w, h))
+			continue;
+		panelModes[i].width = w;
+		panelModes[i].height = h;
+	}
+}
 
 UInt32 QemuVga_NumModeIDs(void)
 {
 	return QV_NUM_MODES;
+}
+
+void QemuVga_ModeSize(UInt32 index, UInt32 *width, UInt32 *height)
+{
+	const struct _vMode *m = ModeAt(index);
+
+	if (width)
+		*width = m->width;
+	if (height)
+		*height = m->height;
 }
 
 /* index = mode ID - 1 */
@@ -66,7 +125,7 @@ Boolean QemuVga_ModeAvailable(UInt32 index)
 
 	if (index >= QV_NUM_MODES)
 		return false;
-	m = &qvModes[index];
+	m = ModeAt(index);
 	if (m->width == 0 || m->height == 0)
 		return false;
 	/* Must fit in VRAM at the deepest depth (below the cursor slot) */
@@ -92,14 +151,14 @@ UInt32 QemuVga_NextMode(UInt32 prevIndex)
 	if (prevIndex != kQvNoMode) {
 		if (prevIndex >= QV_NUM_MODES)
 			return kQvNoMode;
-		prev = &qvModes[prevIndex];
+		prev = ModeAt(prevIndex);
 	}
 	for (i = 0; i < QV_NUM_MODES; i++) {
 		if (!QemuVga_ModeAvailable(i))
 			continue;
-		if (prev && !ModeLess(prev, &qvModes[i]))
+		if (prev && !ModeLess(prev, ModeAt(i)))
 			continue;
-		if (best == kQvNoMode || ModeLess(&qvModes[i], &qvModes[best]))
+		if (best == kQvNoMode || ModeLess(ModeAt(i), ModeAt(best)))
 			best = i;
 	}
 	return best;
@@ -110,7 +169,7 @@ UInt32 QemuVga_FindMode(UInt32 width, UInt32 height)
 	UInt32 i;
 
 	for (i = 0; i < QV_NUM_MODES; i++) {
-		if (qvModes[i].width == width && qvModes[i].height == height &&
+		if (ModeAt(i)->width == width && ModeAt(i)->height == height &&
 		    QemuVga_ModeAvailable(i))
 			return i;
 	}
@@ -124,7 +183,7 @@ UInt16 QemuVga_InitModes(void)
 
 	lprintf("Available modes:\n");
 	for (i = QemuVga_NextMode(kQvNoMode); i != kQvNoMode; i = QemuVga_NextMode(i)) {
-		lprintf("   ID %d: %d, %d\n", i + 1, qvModes[i].width, qvModes[i].height);
+		lprintf("   ID %d: %d, %d\n", i + 1, ModeAt(i)->width, ModeAt(i)->height);
 		n++;
 	}
 	return n;

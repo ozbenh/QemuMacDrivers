@@ -205,6 +205,7 @@ OSStatus QemuVga_Init(void)
 	lprintf("Current setting: %dx%dx%d\n", width, height, depth);
 
 	GLOBAL.depth = GLOBAL.bootDepth = depth;
+	QemuVga_InitPanelModes(width, height);
 	GLOBAL.numModes = QemuVga_InitModes();
 	lprintf("Number of modes: %d\n", GLOBAL.numModes);
 
@@ -339,10 +340,7 @@ OSStatus QemuVga_GetModeInfo(UInt32 index, UInt32 *width, UInt32 *height)
 {
 	if (!QemuVga_ModeAvailable(index))
 		return paramErr;
-	if (width)
-		*width = qvModes[index].width;
-	if (height)
-		*height = qvModes[index].height;
+	QemuVga_ModeSize(index, width, height);
 	return noErr;
 }
 
@@ -353,8 +351,7 @@ OSStatus QemuVga_GetModePages(UInt32 index, UInt32 depth,
 
 	if (!QemuVga_ModeAvailable(index))
 		return paramErr;
-	width = qvModes[index].width;
-	height = qvModes[index].height;
+	QemuVga_ModeSize(index, &width, &height);
 	pBytes = width * ((depth + 7) / 8) * height;
 	if (pageSize)
 		*pageSize = pBytes;
@@ -375,8 +372,7 @@ OSStatus QemuVga_SetMode(UInt32 mode, UInt32 depth, UInt32 page)
 	if (!QemuVga_ModeAvailable(mode))
 		return paramErr;
 	
-	width = qvModes[mode].width;
-	height = qvModes[mode].height;
+	QemuVga_ModeSize(mode, &width, &height);
 	QemuVga_GetModePages(mode, depth, &pageSize, &numPages);
 	lprintf("Set Mode: %dx%dx%d has %d pages\n", width, height, depth, numPages);
 	if (page >= numPages)
