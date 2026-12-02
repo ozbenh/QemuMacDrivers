@@ -144,8 +144,8 @@ jobs:
             GLHello/build/GLHello.dsk
             GLHello/glhello_gen.h
 
-  # UTM Clipboard: Mac OS 9 background-only app, text clipboard over the
-  # .VirtioSerial driver (classicvirtio fork, device-console.c).
+  # UTM Clipboard: Mac OS 9 system extension (68k INIT), text clipboard over
+  # the .VirtioSerial driver (classicvirtio fork, device-console.c).
   utmclipboard:
     runs-on: ubuntu-latest
     steps:
@@ -160,14 +160,14 @@ jobs:
           path: sdk
           sparse-checkout: third_party/InterfacesAndLibraries
 
-      - name: Build UTM Clipboard with Retro68 (PowerPC)
+      - name: Build UTM Clipboard with Retro68 (68k INIT)
         run: |
           docker pull -q ghcr.io/autc04/retro68
           docker run --rm -v "$PWD:/src" -w /src/UTMClipboard -i ghcr.io/autc04/retro68 /bin/bash <<'EOF2'
           set -e
           /Retro68-build/bin/interfaces-and-libraries.sh /Retro68-build/toolchain /src/sdk/third_party/InterfacesAndLibraries
           command -v cmake >/dev/null || { apt-get update -qq && apt-get install -y -qq cmake; }
-          TC=$(find /Retro68-build/toolchain -name retroppc.toolchain.cmake | head -1)
+          TC=$(find /Retro68-build/toolchain -name retro68.toolchain.cmake | head -1)
           mkdir -p build && cd build
           cmake .. -DCMAKE_TOOLCHAIN_FILE="$TC"
           make

@@ -1,10 +1,17 @@
 /*
  * UTM Clipboard: shares the text clipboard of Mac OS 9 with the host (UTM).
  *
- * A background-only application.  It talks to UTM's guest clipboard bridge
- * (UTMIntelMacClipboard, a port of VirtualIntelMac's VIMClipboardBridge) over
- * the "org.vim.clipboard" virtio-serial port, which the .VirtioSerial driver
- * (classicvirtio fork, device-console.c) offers through the Device Manager.
+ * A system extension (68k INIT, runs under Mac OS 9's 68k emulator).  Mac
+ * OS keeps the scrap per process and hands it over only when the front
+ * application changes, so a background application never sees the user's
+ * clipboard.  This extension installs a jGNEFilter, which runs inside the
+ * front application each time it asks for an event, and reads and writes
+ * the scrap there.
+ *
+ * It talks to UTM's guest clipboard bridge (UTMIntelMacClipboard, a port of
+ * VirtualIntelMac's VIMClipboardBridge) over the "org.vim.clipboard"
+ * virtio-serial port, which the .VirtioSerial driver (classicvirtio fork,
+ * device-console.c) offers through the Device Manager.
  *
  * Protocol 2 of VirtualIntelMac's guest helpers: newline-delimited JSON.
  *   guest -> host  {"type":"hello","protocol":2,"token":"classic-mac-os"}
@@ -23,18 +30,21 @@
 
 #include <Devices.h>
 #include <Events.h>
+#include <LowMem.h>
 #include <Memory.h>
 #include <OSUtils.h>
-#include <Quickdraw.h>
+#include <Processes.h>
+#include <Resources.h>
 #include <Scrap.h>
 #include <Types.h>
 
+#include "Retro68Runtime.h"
+
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 #define TOKEN "classic-mac-os"
-#define MAXLINE (2L * 1024 * 1024)
+#define MAXLINE (512L * 1024)
 
 /* MacRoman 0x80-0xFF to Unicode (Apple's ROMAN.TXT, Mac OS 8.5+: 0xDB is the euro) */
 static const uint16_t roman[128] = {
@@ -56,16 +66,22 @@ static const uint16_t roman[128] = {
 	0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
 };
 
-static short driver;            /* .VirtioSerial reference number */
+static short driver;            /* .VirtioSerial reference number, 0 until open */
+static unsigned long openAt;    /* ticks of the last open attempt */
 static Boolean ready;           /* the host answered our hello */
 static unsigned long helloAt;   /* ticks of the last hello */
 static unsigned long pingAt;    /* ticks of the last ping */
+static unsigned long runAt;     /* ticks of the last filter pass */
 static long sentSeq, recvSeq;
 static short scrapCount;        /* the scrap we last sent or wrote */
+static Boolean scrapKnown;
 
 static Handle lineH;            /* bytes received, up to a newline */
 static long lineLen;
 static Boolean lineTooLong;
+
+static Handle pendH;            /* host text (MacRoman) waiting for the front app */
+static Boolean pending;
 
 /* ---------------------------------------------------------------- output */
 
@@ -84,6 +100,14 @@ static void outStr(const char *s) {
 	while (*s) outByte((unsigned char)*s++);
 }
 
+static void outNum(long v) {
+	char d[12];
+	int n = 0;
+	if (v < 0) { outByte('-'); v = -v; }
+	do { d[n++] = '0' + v % 10; v /= 10; } while (v && n < 11);
+	while (n) outByte(d[--n]);
+}
+
 static void outUTF8(uint32_t u) {
 	if (u < 0x80) {
 		outByte(u);
@@ -97,9 +121,10 @@ static void outUTF8(uint32_t u) {
 	}
 }
 
+static const char hexd[] = "0123456789abcdef";
+
 /* A MacRoman string as a JSON string body (UTF-8, CR -> LF) */
 static void outJSONText(const unsigned char *p, long n) {
-	char esc[8];
 	for (long i = 0; i < n; i++) {
 		unsigned char c = p[i];
 		if (c == '\r') {
@@ -110,8 +135,9 @@ static void outJSONText(const unsigned char *p, long n) {
 		} else if (c == '\t') {
 			outStr("\\t");
 		} else if (c < 0x20 || c == 0x7F) {
-			sprintf(esc, "\\u%04x", c);
-			outStr(esc);
+			outStr("\\u00");
+			outByte(hexd[c >> 4]);
+			outByte(hexd[c & 15]);
 		} else if (c >= 0x80) {
 			outUTF8(roman[c - 0x80]);
 		} else {
@@ -122,7 +148,7 @@ static void outJSONText(const unsigned char *p, long n) {
 
 static void sendOut(void) {
 	ParamBlockRec pb;
-	if (!outLen) return;
+	if (!outLen || !driver) { outLen = 0; return; }
 	outByte('\n');
 	memset(&pb, 0, sizeof pb);
 	pb.ioParam.ioRefNum = driver;
@@ -141,9 +167,9 @@ static void sendHello(void) {
 }
 
 static void sendPong(long seq) {
-	char buf[64];
-	sprintf(buf, "{\"type\":\"pong\",\"sequence\":%ld}", seq);
-	outStr(buf);
+	outStr("{\"type\":\"pong\",\"sequence\":");
+	outNum(seq);
+	outStr("}");
 	sendOut();
 }
 
@@ -255,7 +281,7 @@ static void handleLine(const char *p, const char *end) {
 		pingAt = TickCount();
 		recvSeq = 0;
 		sentSeq = 0;
-		scrapCount = InfoScrap()->scrapCount; /* only later copies go out */
+		scrapKnown = false; /* take the current scrap as seen, send later copies */
 	} else if (jsonIsString(type, end, "ping")) {
 		pingAt = TickCount();
 		sendPong(jsonNumber(jsonValue(p, end, "sequence"), end));
@@ -263,18 +289,19 @@ static void handleLine(const char *p, const char *end) {
 		long seq = jsonNumber(jsonValue(p, end, "sequence"), end);
 		if (seq > recvSeq && decodeText(jsonValue(p, end, "text"), end)) {
 			recvSeq = seq;
-			ZeroScrap();
-			HLock(outH);
-			PutScrap(outLen, 'TEXT', *outH);
-			HUnlock(outH);
-			scrapCount = InfoScrap()->scrapCount;
+			/* keep it until the front application's scrap can take it */
+			SetHandleSize(pendH, outLen);
+			if (MemError() == noErr) {
+				BlockMoveData(*outH, *pendH, outLen);
+				pending = true;
+			}
 		}
 		outLen = 0;
 	}
 }
 
 static void pollDriver(void) {
-	char buf[4096];
+	char buf[1024];
 	ParamBlockRec pb;
 
 	for (;;) {
@@ -308,14 +335,29 @@ static void pollDriver(void) {
 	}
 }
 
-/* ---------------------------------------------------------------- scrap */
+/* ---------------------------------------------------------------- scrap
+ * These run in the front application, whose scrap is the user's. */
 
-static void pollScrap(void) {
+static void putHostText(void) {
+	ZeroScrap();
+	HLock(pendH);
+	PutScrap(GetHandleSize(pendH), 'TEXT', *pendH);
+	HUnlock(pendH);
+	pending = false;
+	scrapCount = InfoScrap()->scrapCount;
+	scrapKnown = true;
+}
+
+static void sendGuestText(void) {
 	short now = InfoScrap()->scrapCount;
 	Handle h;
 	long off, len;
-	char head[64];
 
+	if (!scrapKnown) {
+		scrapCount = now;
+		scrapKnown = true;
+		return;
+	}
 	if (now == scrapCount) return;
 	scrapCount = now;
 
@@ -324,8 +366,9 @@ static void pollScrap(void) {
 	len = GetScrap(h, 'TEXT', &off);
 	if (len > 0) {
 		sentSeq++;
-		sprintf(head, "{\"type\":\"text\",\"sequence\":%ld,\"text\":\"", sentSeq);
-		outStr(head);
+		outStr("{\"type\":\"text\",\"sequence\":");
+		outNum(sentSeq);
+		outStr(",\"text\":\"");
 		HLock(h);
 		outJSONText((const unsigned char *)*h, len);
 		HUnlock(h);
@@ -335,36 +378,81 @@ static void pollScrap(void) {
 	DisposeHandle(h);
 }
 
-/* ---------------------------------------------------------------- main */
+/* ---------------------------------------------------------------- filter */
 
-int main(void) {
-	EventRecord ev;
-	unsigned long lastScrapPoll = 0;
+static Boolean inFront(void) {
+	ProcessSerialNumber front, cur;
+	Boolean same = false;
+	if (GetFrontProcess(&front) != noErr || GetCurrentProcess(&cur) != noErr) return false;
+	return SameProcess(&front, &cur, &same) == noErr && same;
+}
 
-	MaxApplZone();
-	MoreMasters();
-	InitGraf(&qd.thePort);
+/* Called from the glue below, in the context of whichever process asked
+ * for an event; does its work only in the front application. */
+void UTMClipFilter(EventRecord *ev) {
+	static Boolean busy;
+	unsigned long t = TickCount();
 
-	if (OpenDriver("\p.VirtioSerial", &driver) != noErr) {
-		return 0; /* no virtio-serial port: nothing to share */
+	if (busy || t - runAt < 6) return;
+	busy = true;
+	runAt = t;
+
+	if (!driver && t - openAt >= 5 * 60) {
+		openAt = t;
+		if (OpenDriver("\p.VirtioSerial", &driver) != noErr) driver = 0;
 	}
-	outH = NewHandle(4096);
-	lineH = NewHandle(4096);
-	if (!outH || !lineH) return 0;
-
-	for (;;) {
-		WaitNextEvent(everyEvent, &ev, 6, NULL);
+	if (driver && inFront()) {
 		pollDriver();
-
-		unsigned long t = TickCount();
 		if (!ready) {
 			if (t - helloAt >= 5 * 60) sendHello();
 		} else if (t - pingAt >= 40 * 60) {
 			ready = false; /* UTM went away (or restarted): say hello again */
-		} else if (t - lastScrapPoll >= 30) {
-			lastScrapPoll = t;
-			pollScrap();
+		} else if (pending) {
+			putHostText();
+		} else {
+			sendGuestText();
 		}
 	}
-	return 0;
+	busy = false;
+}
+
+void *UTMClipOld;
+
+/* jGNEFilter: A1 = event record, D0 and the word at 4(SP) = result.
+ * Save everything, run the C filter, chain to the previous filter. */
+void UTMClipGlue(void);
+__asm__(
+	"	.text\n"
+	"	.globl UTMClipGlue\n"
+	"UTMClipGlue:\n"
+	"	movem.l %d0-%d7/%a0-%a6,-(%sp)\n"
+	"	move.l %a1,-(%sp)\n"
+	"	jsr UTMClipFilter\n"
+	"	addq.l #4,%sp\n"
+	"	movem.l (%sp)+,%d0-%d7/%a0-%a6\n"
+	"	tst.l UTMClipOld\n"
+	"	beq.s 1f\n"
+	"	move.l UTMClipOld,-(%sp)\n"
+	"1:	rts\n"
+);
+
+void _start(void) {
+	Handle self;
+	THz zone = GetZone();
+
+	SetZone(SystemZone());
+	RETRO68_RELOCATE();
+	Retro68CallConstructors();
+
+	outH = NewHandleSys(4096);
+	lineH = NewHandleSys(4096);
+	pendH = NewHandleSys(0);
+	if (outH && lineH && pendH) {
+		/* stay in memory after the INIT returns */
+		self = Get1Resource('INIT', 128);
+		if (self) DetachResource(self);
+		UTMClipOld = (void *)LMGetGNEFilter();
+		LMSetGNEFilter((GNEFilterUPP)UTMClipGlue);
+	}
+	SetZone(zone);
 }

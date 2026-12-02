@@ -1,23 +1,10 @@
-#include "Processes.r"
+#include "Retro68.r"
 
-/* Background only, no menu or windows; ID 0 takes precedence over Retro68's -1 */
-resource 'SIZE' (0) {
-	reserved,
-	ignoreSuspendResumeEvents,
-	reserved,
-	canBackground,
-	needsActivateOnFGSwitch,
-	onlyBackground,
-	dontGetFrontClicks,
-	ignoreChildDiedEvents,
-	is32BitCompatible,
-	notHighLevelEventAware,
-	onlyLocalHLEvents,
-	notStationeryAware,
-	dontUseTextEditServices,
-	reserved,
-	reserved,
-	reserved,
-	3 * 1024 * 1024,
-	3 * 1024 * 1024
+type 'INIT' {
+	RETRO68_CODE_TYPE
+};
+
+/* Loaded into the system heap, locked; _start detaches it to stay resident */
+resource 'INIT' (128, sysheap, locked) {
+	dontBreakAtEntry, $$read("UTMClipboard.flt");
 };
