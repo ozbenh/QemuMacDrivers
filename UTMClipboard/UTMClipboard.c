@@ -189,10 +189,15 @@ static const char *jsonValue(const char *p, const char *end, const char *key) {
 		if (*p == '{') { depth++; continue; }
 		if (*p == '}') { depth--; continue; }
 		if (*p != '"') continue;
+		/* a key is a string followed by ':' (a value like "text" is not) */
 		if (depth == 1 && end - p > (long)kl + 1 && !memcmp(p + 1, key, kl) && p[kl + 1] == '"') {
 			const char *q = p + kl + 2;
-			while (q < end && (*q == ' ' || *q == ':')) q++;
-			return q;
+			while (q < end && *q == ' ') q++;
+			if (q < end && *q == ':') {
+				q++;
+				while (q < end && *q == ' ') q++;
+				return q;
+			}
 		}
 		inStr = true;
 	}
